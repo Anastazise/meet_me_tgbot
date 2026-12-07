@@ -1,0 +1,5 @@
+{
+    "python.terminal.useEnvFile": true,
+    "files.autoSave": "onFocusChange",
+    "files.defaultLanguage": "Russian"
+}
