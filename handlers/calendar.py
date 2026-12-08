@@ -113,8 +113,10 @@ async def toggle_slot(callback: CallbackQuery, db: Database) -> None:
     chat_id = int(chat_id_text)
     day = date.fromisoformat(day_text)
 
-    if await db.members_count(chat_id) == 0:
-        await db.join_team(chat_id, callback.from_user.id, callback.from_user.full_name)
+    name = callback.from_user.full_name or callback.from_user.username or str(
+        callback.from_user.id
+    )
+    await db.join_team(chat_id, callback.from_user.id, name)
 
     is_free = await db.toggle_slot(
         chat_id,

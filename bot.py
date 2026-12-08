@@ -18,7 +18,7 @@ async def main() -> None:
     )
 
     settings = load_settings()
-    db = Database(settings.database_path)
+    db = Database(settings.database_url)
     await db.init()
 
     bot = Bot(
@@ -27,11 +27,16 @@ async def main() -> None:
     )
     dp = Dispatcher()
     dp["db"] = db
+    dp["settings"] = settings
     dp.include_router(start_router)
     dp.include_router(calendar_router)
 
-    await bot.delete_webhook(drop_pending_updates=True)
-    await dp.start_polling(bot)
+    try:
+        await bot.delete_webhook(drop_pending_updates=True)
+        await dp.start_polling(bot)
+    finally:
+        await bot.session.close()
+        await db.close()
 
 
 if __name__ == "__main__":
