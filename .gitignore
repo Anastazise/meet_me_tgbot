@@ -13,3 +13,5 @@ webapp/.env.local
 *.pem
 *.key
 *.dump
+
+/.codex/
