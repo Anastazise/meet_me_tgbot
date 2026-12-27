@@ -59,6 +59,22 @@ def _database(request: Request) -> Database:
     return request.app.state.database
 
 
+def _validate_interval(start: time, end: time) -> None:
+    if any(
+        value.tzinfo is not None or value.second or value.microsecond
+        for value in (start, end)
+    ):
+        raise HTTPException(
+            status_code=422,
+            detail="Use local times with minute precision.",
+        )
+    if start >= end:
+        raise HTTPException(
+            status_code=422,
+            detail="The interval end must be later than its start.",
+        )
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     settings = load_settings()
@@ -77,6 +93,13 @@ app = FastAPI(title="Meet Me Mini App API", lifespan=lifespan)
 
 @app.get("/health")
 async def health() -> dict[str, str]:
+    return {"status": "ok"}
+
+
+@app.get("/ready")
+async def ready(request: Request) -> dict[str, str]:
+    if not await _database(request).is_ready():
+        raise HTTPException(status_code=503, detail="Database unavailable.")
     return {"status": "ok"}
 
 
@@ -167,11 +190,7 @@ async def set_availability(
             status_code=422,
             detail="Availability can only be changed within the next 30 days.",
         )
-    if body.start >= body.end:
-        raise HTTPException(
-            status_code=422,
-            detail="The interval end must be later than its start.",
-        )
+    _validate_interval(body.start, body.end)
     try:
         await _database(request).set_availability(
             team_id,
@@ -195,11 +214,7 @@ async def add_custom_slot(
     request: Request,
     user: dict[str, Any] = Depends(get_authenticated_user),
 ) -> dict[str, bool]:
-    if body.start >= body.end:
-        raise HTTPException(
-            status_code=422,
-            detail="The interval end must be later than its start.",
-        )
+    _validate_interval(body.start, body.end)
     try:
         created = await _database(request).add_custom_slot(
             team_id,
@@ -222,11 +237,7 @@ async def remove_custom_slot(
     end: time = Query(...),
     user: dict[str, Any] = Depends(get_authenticated_user),
 ) -> dict[str, bool]:
-    if start >= end:
-        raise HTTPException(
-            status_code=422,
-            detail="The interval end must be later than its start.",
-        )
+    _validate_interval(start, end)
     removed = await _database(request).remove_custom_slot(
         team_id,
         user["id"],

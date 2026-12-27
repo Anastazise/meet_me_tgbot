@@ -1,5 +1,6 @@
-from urllib.parse import quote
-from typing import Optional
+from __future__ import annotations
+
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from aiogram import Router
 from aiogram.filters import CommandStart
@@ -20,7 +21,7 @@ router = Router(name="start")
 
 def join_keyboard(
     chat_id: int,
-    invite_url: Optional[str],
+    invite_url: str | None,
 ) -> InlineKeyboardMarkup:
     buttons = [
         InlineKeyboardButton(
@@ -44,17 +45,19 @@ def join_keyboard(
 async def bot_added(event: ChatMemberUpdated, db: Database) -> None:
     if event.chat.type not in ("group", "supergroup"):
         return
-    if event.new_chat_member.status not in ("member", "administrator"):
+    active_statuses = ("member", "administrator")
+    if (
+        event.new_chat_member.status not in active_statuses
+        or event.old_chat_member.status in active_statuses
+    ):
         return
 
     await db.ensure_team(event.chat.id, event.chat.title or "Группа")
-    invite_token = await db.create_invite(event.chat.id)
     bot_info = await event.bot.get_me()
-    invite_url = (
-        f"https://t.me/{bot_info.username}?start=join_{invite_token}"
-        if bot_info.username
-        else None
-    )
+    invite_url = None
+    if bot_info.username:
+        invite_token = await db.create_invite(event.chat.id)
+        invite_url = f"https://t.me/{bot_info.username}?start=join_{invite_token}"
     await event.bot.send_message(
         event.chat.id,
         "Привет! Я помогу выбрать время встречи.\n\n"
@@ -83,8 +86,14 @@ async def start_private(
     invite_token = payload.removeprefix("join_") if payload.startswith("join_") else ""
     app_url = settings.webapp_url
     if invite_token:
-        separator = "&" if "?" in app_url else "?"
-        app_url = f"{app_url}{separator}invite={quote(invite_token, safe='')}"
+        parts = urlsplit(app_url)
+        query = [
+            (name, value)
+            for name, value in parse_qsl(parts.query, keep_blank_values=True)
+            if name != "invite"
+        ]
+        query.append(("invite", invite_token))
+        app_url = urlunsplit(parts._replace(query=urlencode(query)))
 
     await message.answer(
         "Откройте приложение, чтобы выбрать группу и отметить свободное время.",

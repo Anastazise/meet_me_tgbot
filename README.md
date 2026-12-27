@@ -1,169 +1,93 @@
-# Meet Me — Telegram Mini App
+# Meet Me
 
-Telegram Mini App for coordinating meetups. Members of a Telegram group can mark
-their available times in a calendar, see each other's availability, and find
-overlapping time ranges.
+Telegram-бот и Mini App помогают группе выбрать время встречи. Каждый отмечает свободные интервалы, а календарь показывает их пересечение. Например, для 09:00–12:00 и 10:00–13:00 общее время будет 10:00–12:00.
 
-The project contains:
+## Как пользоваться
 
-- an `aiogram` bot that registers Telegram groups and shares Mini App invitations;
-- a FastAPI backend that authenticates Telegram users and exposes the calendar API;
-- a React + TypeScript Mini App;
-- a PostgreSQL database shared by the bot and API.
+1. Добавьте бота в группу. Откройте приглашение и нажмите **Старт** в личном чате.
+2. Нажмите **Открыть календарь**, выберите команду и отметьте время. Можно добавить свои интервалы.
+3. Посмотрите общее время в приложении или через `/calendar` в группе. В боте доступны и стандартные интервалы.
 
-## Features
+Участники команды видят расписание друг друга в Mini App. Ссылка-приглашение даёт доступ к команде, поэтому не публикуйте её открыто. Выход из команды удаляет ваши отметки и личные интервалы этой команды.
 
-- Month-grid calendar with a 30-day availability window.
-- Past dates and dates outside the window cannot be selected.
-- Default intervals: 09:00–12:00, 12:00–17:00, and 17:00–21:00.
-- Personal custom intervals that can be reused across dates.
-- Participant availability and common time ranges.
-- Group invitations and leaving a group.
-- Russian and English UI.
-- Light and dark themes, using Telegram/device preference by default.
+## Запуск на VPS
 
-## Requirements
+Нужны токен от [BotFather](https://t.me/BotFather), Docker с Compose v2 или новее и домен с DNS-записью на сервер. Откройте порты 80 и 443. Caddy получает сертификат HTTPS автоматически.
 
-- Python 3.11 or newer.
-- Node.js 20 or newer and npm.
-- PostgreSQL 14 or newer.
-- A Telegram bot token from @BotFather.
-- An HTTPS URL for testing the Mini App inside Telegram. A local development
-  server can be exposed with an HTTPS tunnel.
-
-Docker is not required for the local setup described below.
-
-## Local setup
-
-### 1. Prepare PostgreSQL
-
-Start your local PostgreSQL service, then create a user and database. For
-example, if PostgreSQL command-line tools are on `PATH`:
+Из корня проекта на сервере при первом запуске выполните
 
 ```bash
-createuser -P meetme
-createdb -O meetme meetme
+cp .env.example .env
+chmod 600 .env
+openssl rand -hex 32
 ```
 
-Set a password when prompted and use that password in `DATABASE_URL` below.
+Заполните три поля в `.env`. Если файл уже есть, обновите его без перезаписи.
 
-### 2. Configure Python
+| Поле | Что указать |
+|---|---|
+| BOT_TOKEN | Токен бота |
+| DOMAIN | Домен без протокола и пути, например meet.example.org |
+| POSTGRES_PASSWORD | Пароль из команды выше, только латинские буквы и цифры |
 
-From the repository root:
+Compose формирует DATABASE_URL и WEBAPP_URL сам. Остановите другие экземпляры бота с тем же токеном перед запуском.
+
+```bash
+docker compose up -d --build --wait
+docker compose ps
+curl -fsS https://meet.example.org/ready
+```
+
+Подставьте свой домен. Ответ `{"status":"ok"}` подтверждает доступ API к PostgreSQL. Укажите адрес приложения с HTTPS в BotFather. Проверьте приглашение и пересечение времени с двух аккаунтов.
+
+**Публикация через GitHub Actions** запускается вручную из main. [Настройка SSH, секретов и перенос SQLite](docs/HOSTING.md).
+
+## Обслуживание
+
+```bash
+docker compose logs --tail=80 api bot caddy
+docker compose exec -T postgres pg_dump -U meetme -Fc meetme > meetme.dump
+```
+
+Храните дамп вне репозитория. Перед обновлением сделайте резервную копию. Данные живут в томе PostgreSQL. Команда `docker compose down -v` удаляет тома. Смена пароля в файле не меняет пароль в существующей базе.
+
+## Локальная разработка
+
+Используйте Python 3.11, Node.js 22 и отдельную базу PostgreSQL. В локальном `.env` укажите BOT_TOKEN, DATABASE_URL и публичный HTTPS-адрес WEBAPP_URL. Для разработки подойдёт туннель к порту 5173, например `cloudflared tunnel --url http://localhost:5173`.
 
 ```bash
 python3.11 -m venv .venv
 source .venv/bin/activate
-python -m pip install -r requirements.txt
-cp .env.example .env
+python -m pip install -r requirements-test.txt
+npm ci --prefix webapp
 ```
 
-Edit `.env` and set:
+Запустите процессы в отдельных терминалах из корня проекта.
 
-- `BOT_TOKEN` — token from @BotFather.
-- `DATABASE_URL` — for example,
-  `postgresql://meetme:your-password@127.0.0.1:5432/meetme`.
-- `WEBAPP_URL` — the HTTPS URL used by Telegram. For friend testing, use the
-  HTTPS address provided by your tunnel.
-- `SQLITE_MIGRATION_PATH` — normally leave this as `meet_me.db`.
+| Процесс | Команда |
+|---|---|
+| API | `.venv/bin/uvicorn api.main:app --reload --no-access-log` |
+| Mini App | `npm run dev --prefix webapp` |
+| Бот | `.venv/bin/python bot.py` |
 
-Never put a real bot token in `.env.example`, frontend code, or Git. Keep it in
-the ignored `.env` file. If a token was previously exposed, revoke it with
-@BotFather and replace it.
+Vite перенаправляет запросы API на порт 8000. Для авторизации открывайте приложение из Telegram.
 
-### 3. Preserve existing SQLite data
-
-The old bot stores data in `meet_me.db`. To copy its groups, members, and default
-availability to PostgreSQL, run this once before starting the bot or API:
+## Проверки
 
 ```bash
-python -m scripts.migrate_sqlite_to_postgres
+.venv/bin/python -m unittest discover -s tests -v
+npm run build --prefix webapp
+docker build -t meet-me .
 ```
 
-The script reads SQLite without modifying it and can be run again safely. Keep
-the SQLite file as a backup until you have verified the imported data.
+Для интеграционных тестов задайте TEST_DATABASE_URL с адресом отдельной тестовой PostgreSQL. Без неё эти тесты пропускаются. В CI база создаётся автоматически.
 
-### 4. Start the API, frontend, and bot
-
-Use three terminal windows, all from the repository root.
-
-Terminal 1 — API:
+Мобильные сценарии проверяются в Chrome с имитацией Telegram и API. После сборки клиента запустите
 
 ```bash
-source .venv/bin/activate
-uvicorn api.main:app --reload --host 127.0.0.1 --port 8000
+browser_dir=$(mktemp -d)
+npm install --prefix "$browser_dir" --ignore-scripts playwright-core@1.55.0
+NODE_PATH="$browser_dir/node_modules" node tests/frontend-mobile.cjs
 ```
 
-Terminal 2 — Mini App:
-
-```bash
-cd webapp
-npm install
-npm run dev -- --host 0.0.0.0
-```
-
-Terminal 3 — Telegram bot:
-
-```bash
-source .venv/bin/activate
-python bot.py
-```
-
-The API health check is at `http://127.0.0.1:8000/health`. The Vite development
-server proxies `/api` requests to the local API.
-
-### 5. Open it in Telegram
-
-Telegram needs an HTTPS address to open the Mini App. Expose the Vite server on
-port `5173` with an HTTPS tunneling tool, then:
-
-1. Put the tunnel's HTTPS URL in `WEBAPP_URL` in `.env`.
-2. Configure that URL as the bot's Main Mini App URL in @BotFather.
-3. Restart the bot so it reads the updated `.env`.
-4. Add the bot to a test group. The bot posts a group invitation link.
-5. A participant opens that link, starts the bot in private chat, and presses
-   **Open calendar**. The invite is validated by the API and associates that
-   Telegram account with the group.
-6. Other participants repeat the invite flow. They can then mark availability
-   and see the shared calendar.
-
-For already registered members, opening the Main Mini App from the bot lets
-them select one of their groups. Each participant needs to open the app with
-their own Telegram account.
-
-The `WEBAPP_URL` tunnel address may change when the tunnel restarts. Update
-`.env` and the Main Mini App URL in @BotFather when that happens.
-
-## Tests
-
-Run the backend unit tests:
-
-```bash
-source .venv/bin/activate
-python -m unittest discover -s tests -v
-```
-
-Build and type-check the frontend:
-
-```bash
-cd webapp
-npm run build
-```
-
-## SQLite migration details
-
-The migration maps the old slot identifiers to their existing time ranges.
-PostgreSQL tables are initialized automatically when the bot or API starts.
-Leaving a group removes that member's availability from PostgreSQL; it does not
-delete the Telegram group or other members.
-
-## Project structure
-
-- `bot.py` — Telegram polling process.
-- `handlers/` — existing bot commands, group registration, and inline fallback.
-- `api/main.py` — FastAPI routes and local serving of a built frontend.
-- `api/auth.py` — validation of Telegram Mini App `initData`.
-- `database.py` — shared PostgreSQL operations used by bot and API.
-- `intervals.py` — common time-range calculation.
-- `scripts/migrate_sqlite_to_postgres.py` — one-way SQLite data importer.
-- `webapp/src/` — React Mini App, Telegram bridge, API client, and styles.
+Если Chrome установлен в нестандартной папке, укажите путь к исполняемому файлу через CHROME_BIN.

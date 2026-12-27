@@ -1,0 +1,159 @@
+name: CI/CD
+
+on:
+  push:
+    branches: [main, 'codex/**']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: meet-me-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    name: Test and build
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_PASSWORD: localtest
+          POSTGRES_DB: meetme_test
+        ports:
+          - 5432:5432
+        options: --health-cmd "pg_isready -U postgres" --health-interval 3s --health-timeout 3s --health-retries 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install Python dependencies
+        run: python -m pip install -r requirements-test.txt
+
+      - name: Run Python tests
+        env:
+          TEST_DATABASE_URL: postgresql://postgres:localtest@localhost:5432/meetme_test
+        run: python -m unittest discover -s tests -v
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: webapp/package-lock.json
+
+      - name: Install frontend dependencies
+        run: npm ci --prefix webapp
+
+      - name: Type-check and build Mini App
+        run: npm run build --prefix webapp
+
+      - name: Test mobile flows in Chrome
+        run: |
+          npm install --prefix "$RUNNER_TEMP/browser" --ignore-scripts playwright-core@1.55.0
+          NODE_PATH="$RUNNER_TEMP/browser/node_modules" node tests/frontend-mobile.cjs
+
+      - name: Build production image
+        run: docker build --tag meet-me:${{ github.sha }} .
+
+  deploy:
+    name: Deploy to VPS
+    needs: test
+    if: >-
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Validate deployment configuration
+        env:
+          SERVER_HOST: ${{ secrets.SERVER_HOST }}
+          SERVER_USER: ${{ secrets.SERVER_USER }}
+          DEPLOY_PATH: ${{ secrets.DEPLOY_PATH }}
+          DOMAIN: ${{ vars.DOMAIN }}
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          SSH_KNOWN_HOSTS: ${{ secrets.SSH_KNOWN_HOSTS }}
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          POSTGRES_PASSWORD: ${{ secrets.POSTGRES_PASSWORD }}
+        run: |
+          set -euo pipefail
+          [[ -n "$SERVER_HOST" ]] || { echo "::error::Missing secret SERVER_HOST"; exit 1; }
+          [[ -n "$SERVER_USER" ]] || { echo "::error::Missing secret SERVER_USER"; exit 1; }
+          [[ -n "$DEPLOY_PATH" ]] || { echo "::error::Missing secret DEPLOY_PATH"; exit 1; }
+          [[ -n "$DOMAIN" ]] || { echo "::error::Missing Actions variable DOMAIN"; exit 1; }
+          [[ -n "$SSH_PRIVATE_KEY" ]] || { echo "::error::Missing secret SSH_PRIVATE_KEY"; exit 1; }
+          [[ -n "$SSH_KNOWN_HOSTS" ]] || { echo "::error::Missing secret SSH_KNOWN_HOSTS"; exit 1; }
+          [[ -n "$BOT_TOKEN" ]] || { echo "::error::Missing secret BOT_TOKEN"; exit 1; }
+          [[ -n "$POSTGRES_PASSWORD" ]] || { echo "::error::Missing secret POSTGRES_PASSWORD"; exit 1; }
+          if [[ ! "$DEPLOY_PATH" =~ ^/[A-Za-z0-9._/-]+$ ]]; then
+            echo "::error::DEPLOY_PATH must be an absolute path using only letters, digits, dot, underscore, slash, or hyphen."
+            exit 1
+          fi
+          if [[ ! "$DOMAIN" =~ ^[A-Za-z0-9.-]+$ ]]; then
+            echo "::error::DOMAIN must be a hostname without a scheme or path."
+            exit 1
+          fi
+          if [[ ! "$POSTGRES_PASSWORD" =~ ^[A-Za-z0-9]+$ ]]; then
+            echo "::error::POSTGRES_PASSWORD must contain only ASCII letters and digits so it can safely be used in the PostgreSQL URL."
+            exit 1
+          fi
+
+      - name: Prepare SSH and deployment files
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          SSH_KNOWN_HOSTS: ${{ secrets.SSH_KNOWN_HOSTS }}
+          SERVER_HOST: ${{ secrets.SERVER_HOST }}
+          SERVER_USER: ${{ secrets.SERVER_USER }}
+          DEPLOY_PATH: ${{ secrets.DEPLOY_PATH }}
+          DOMAIN: ${{ vars.DOMAIN }}
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          POSTGRES_PASSWORD: ${{ secrets.POSTGRES_PASSWORD }}
+        run: |
+          set -euo pipefail
+          umask 077
+          install -m 700 -d "$HOME/.ssh"
+          printf '%s\n' "$SSH_PRIVATE_KEY" > "$HOME/.ssh/deploy_key"
+          chmod 600 "$HOME/.ssh/deploy_key"
+          printf '%s\n' "$SSH_KNOWN_HOSTS" > "$HOME/.ssh/known_hosts"
+          chmod 600 "$HOME/.ssh/known_hosts"
+          {
+            printf 'DOMAIN=%s\n' "$DOMAIN"
+            printf 'BOT_TOKEN=%s\n' "$BOT_TOKEN"
+            printf 'POSTGRES_PASSWORD=%s\n' "$POSTGRES_PASSWORD"
+          } > "$RUNNER_TEMP/meet-me.env"
+          chmod 600 "$RUNNER_TEMP/meet-me.env"
+          git archive --format=tar.gz -o "$RUNNER_TEMP/meet-me.tar.gz" HEAD
+          echo "REMOTE_TARGET=${SERVER_USER}@${SERVER_HOST}" >> "$GITHUB_ENV"
+          echo "DEPLOY_PATH=${DEPLOY_PATH}" >> "$GITHUB_ENV"
+
+      - name: Deploy on VPS
+        run: |
+          set -euo pipefail
+          remote=(ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -i "$HOME/.ssh/deploy_key" "$REMOTE_TARGET")
+          "${remote[@]}" "set -eu
+            install -d -m 750 '$DEPLOY_PATH'
+            tar -xzf - -C '$DEPLOY_PATH'" < "$RUNNER_TEMP/meet-me.tar.gz"
+          "${remote[@]}" "set -eu
+            cd '$DEPLOY_PATH'
+            umask 077
+            cat > .env.next
+            mv .env.next .env
+            docker compose up -d --build --wait --wait-timeout 180 --remove-orphans
+            docker compose ps" < "$RUNNER_TEMP/meet-me.env"
+
+      - name: Remove temporary deployment files
+        if: always()
+        run: |
+          rm -f "$RUNNER_TEMP/meet-me.env" "$RUNNER_TEMP/meet-me.tar.gz" "$HOME/.ssh/deploy_key" "$HOME/.ssh/known_hosts"
