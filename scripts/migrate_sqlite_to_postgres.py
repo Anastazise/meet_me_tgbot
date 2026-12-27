@@ -1,5 +1,6 @@
 import asyncio
-from datetime import date
+from contextlib import closing
+from datetime import date, time
 from pathlib import Path
 import sqlite3
 
@@ -11,41 +12,36 @@ async def migrate(source_path: Path) -> tuple[int, int, int]:
     if not source_path.is_file():
         raise FileNotFoundError(f"SQLite database not found: {source_path}")
 
+    source_url = source_path.resolve().as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(source_url, uri=True)) as source:
+        source.execute("BEGIN")
+        teams = source.execute(
+            "SELECT chat_id, title FROM teams ORDER BY chat_id"
+        ).fetchall()
+        members = source.execute(
+            "SELECT team_id, user_id, name FROM members ORDER BY team_id, user_id"
+        ).fetchall()
+        legacy_slots = source.execute(
+            """
+            SELECT team_id, user_id, day, slot
+            FROM availability
+            ORDER BY team_id, user_id, day, slot
+            """
+        ).fetchall()
+
+    availability: list[tuple[int, int, date, time, time]] = []
+    for team_id, user_id, day_text, slot in legacy_slots:
+        interval = SLOT_RANGES.get(slot)
+        if interval is None:
+            raise ValueError(f"Unknown legacy slot identifier: {slot}")
+        start, end = interval
+        availability.append((team_id, user_id, date.fromisoformat(day_text), start, end))
+
     settings = load_settings()
     database = Database(settings.database_url)
     await database.init()
     try:
-        with sqlite3.connect(f"file:{source_path}?mode=ro", uri=True) as source:
-            teams = source.execute(
-                "SELECT chat_id, title FROM teams ORDER BY chat_id"
-            ).fetchall()
-            members = source.execute(
-                "SELECT team_id, user_id, name FROM members ORDER BY team_id, user_id"
-            ).fetchall()
-            availability = source.execute(
-                """
-                SELECT team_id, user_id, day, slot
-                FROM availability
-                ORDER BY team_id, user_id, day, slot
-                """
-            ).fetchall()
-
-        for chat_id, title in teams:
-            await database.ensure_team(chat_id, title)
-        for team_id, user_id, name in members:
-            await database.join_team(team_id, user_id, name)
-        for team_id, user_id, day_text, slot in availability:
-            interval = SLOT_RANGES.get(slot)
-            if interval is None:
-                raise ValueError(f"Unknown legacy slot identifier: {slot}")
-            await database.set_availability(
-                team_id,
-                user_id,
-                date.fromisoformat(day_text),
-                interval[0],
-                interval[1],
-                True,
-            )
+        await database.import_legacy_calendar(teams, members, availability)
         return len(teams), len(members), len(availability)
     finally:
         await database.close()

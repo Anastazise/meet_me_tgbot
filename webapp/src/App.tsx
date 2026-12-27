@@ -1,58 +1,14 @@
-import { useEffect, useMemo, useState } from "react";
-import type { FormEvent } from "react";
+import { useEffect, useRef, useState } from "react";
 
-import { apiRequest } from "./api";
-import type { CalendarData, Profile, Team, TimeRange } from "./api";
+import { ApiError, apiRequest } from "./api";
+import type { Profile, Team } from "./api";
 import { messages } from "./i18n";
 import type { Locale } from "./i18n";
+import Notice from "./Notice";
+import TeamWorkspace from "./TeamWorkspace";
+import type { Tab } from "./TeamWorkspace";
 
 type ThemeMode = "system" | "light" | "dark";
-type Tab = "calendar" | "common" | "people";
-
-const DEFAULT_SLOTS: TimeRange[] = [
-  { start: "09:00", end: "12:00" },
-  { start: "12:00", end: "17:00" },
-  { start: "17:00", end: "21:00" },
-];
-
-function localDate(value: string): Date {
-  const [year, month, day] = value.split("-").map(Number);
-  return new Date(year, month - 1, day);
-}
-
-function dateKey(value: Date): string {
-  const year = value.getFullYear();
-  const month = String(value.getMonth() + 1).padStart(2, "0");
-  const day = String(value.getDate()).padStart(2, "0");
-  return `${year}-${month}-${day}`;
-}
-
-function monthIndex(value: Date): number {
-  return value.getFullYear() * 12 + value.getMonth();
-}
-
-function formatMonth(value: Date, locale: Locale): string {
-  return new Intl.DateTimeFormat(locale === "ru" ? "ru-RU" : "en-US", {
-    month: "long",
-    year: "numeric",
-  }).format(value);
-}
-
-function formatDate(value: string, locale: Locale): string {
-  return new Intl.DateTimeFormat(locale === "ru" ? "ru-RU" : "en-US", {
-    weekday: "long",
-    day: "numeric",
-    month: "long",
-  }).format(localDate(value));
-}
-
-function sameRange(left: TimeRange, right: TimeRange): boolean {
-  return left.start === right.start && left.end === right.end;
-}
-
-function rangeLabel(range: TimeRange): string {
-  return `${range.start}–${range.end}`;
-}
 
 function getInitialLocale(): Locale {
   const saved = window.localStorage.getItem("meet-me.locale");
@@ -82,88 +38,63 @@ function getTelegramTheme(): "light" | "dark" {
     : "light";
 }
 
-function calendarCells(month: Date): Array<Date | null> {
-  const firstDay = new Date(month.getFullYear(), month.getMonth(), 1);
-  const offset = (firstDay.getDay() + 6) % 7;
-  const daysInMonth = new Date(
-    month.getFullYear(),
-    month.getMonth() + 1,
-    0,
-  ).getDate();
-  const cellCount = Math.ceil((offset + daysInMonth) / 7) * 7;
+async function openWorkspace() {
+  const profile = await apiRequest<Profile>("/api/me");
+  const url = new URL(window.location.href);
+  const invite = url.searchParams.get("invite");
+  let invitedTeamId: number | null = null;
+  let inviteError: Error | null = null;
+  let retryInvite = false;
 
-  return Array.from({ length: cellCount }, (_, index) => {
-    const day = index - offset + 1;
-    if (day < 1 || day > daysInMonth) {
-      return null;
+  if (invite !== null) {
+    try {
+      const joined = await apiRequest<{ team_id: number }>("/api/join", {
+        method: "POST",
+        body: JSON.stringify({ invite_token: invite }),
+      });
+      invitedTeamId = joined.team_id;
+    } catch (error) {
+      inviteError = error as Error;
+      retryInvite = !(error instanceof ApiError && error.status &&
+        error.status >= 400 && error.status < 500 && error.status !== 429);
     }
-    return new Date(month.getFullYear(), month.getMonth(), day);
-  });
-}
-
-function errorMessage(error: unknown, locale: Locale): string {
-  const message =
-    error instanceof Error ? error.message : "Something went wrong.";
-  if (locale === "en") {
-    return message;
   }
-  const translations: Record<string, string> = {
-    "Open this page from your Telegram bot to continue.":
-      "Откройте приложение через Telegram.",
-    "Telegram authentication required.":
-      "Не удалось подтвердить вход через Telegram.",
-    "Telegram authentication data is invalid or expired.":
-      "Данные входа Telegram устарели. Закройте и снова откройте приложение.",
-    "This group invitation is invalid.":
-      "Ссылка-приглашение недействительна или отозвана.",
-    "You do not belong to this group.":
-      "Вы не состоите в этой группе.",
-    "You are not a member of this group.":
-      "Вы не состоите в этой группе.",
-    "Availability can only be changed within the next 30 days.":
-      "Отмечать доступность можно только в пределах ближайших 30 дней.",
-    "The interval end must be later than its start.":
-      "Конец интервала должен быть позже начала.",
-    "Join the group before creating a custom interval.":
-      "Сначала вступите в группу, затем добавьте интервал.",
-    "Join the group before marking availability.":
-      "Сначала вступите в группу, затем отметьте доступность.",
-    "Add this custom interval before selecting it.":
-      "Сначала добавьте пользовательский интервал.",
-    "Custom interval not found.": "Пользовательский интервал не найден.",
-    "Something went wrong.": "Произошла ошибка. Попробуйте ещё раз.",
+
+  const teams = await apiRequest<Team[]>("/api/teams");
+  if (invite !== null && !retryInvite) {
+    url.searchParams.delete("invite");
+    window.history.replaceState(window.history.state, "", url);
+  }
+
+  const invitedTeam = teams.find((team) => team.chat_id === invitedTeamId);
+  return {
+    profile,
+    teams,
+    teamId: invitedTeam?.chat_id ?? teams[0]?.chat_id ?? null,
+    inviteError,
+    retryInvite,
   };
-  return translations[message] ?? message;
 }
 
 export default function App() {
   const [locale, setLocale] = useState<Locale>(getInitialLocale);
   const [themeMode, setThemeMode] = useState<ThemeMode>(getInitialTheme);
-  const [systemTheme, setSystemTheme] = useState<"light" | "dark">(
-    getTelegramTheme,
-  );
-  const [profile, setProfile] = useState<Profile | null>(null);
-  const [teams, setTeams] = useState<Team[]>([]);
-  const [teamId, setTeamId] = useState<number | null>(null);
-  const [calendar, setCalendar] = useState<CalendarData | null>(null);
-  const [selectedDate, setSelectedDate] = useState(dateKey(new Date()));
-  const [visibleMonth, setVisibleMonth] = useState(() => {
-    const today = new Date();
-    return new Date(today.getFullYear(), today.getMonth(), 1);
-  });
-  const [tab, setTab] = useState<Tab>("calendar");
+  const [systemTheme, setSystemTheme] = useState<"light" | "dark">(getTelegramTheme);
+  const [workspace, setWorkspace] = useState<Awaited<ReturnType<typeof openWorkspace>> | null>(null);
   const [loading, setLoading] = useState(true);
-  const [calendarLoading, setCalendarLoading] = useState(false);
-  const [error, setError] = useState("");
-  const [customStart, setCustomStart] = useState("");
-  const [customEnd, setCustomEnd] = useState("");
-  const [refreshKey, setRefreshKey] = useState(0);
-
+  const [openError, setOpenError] = useState<Error | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [tab, setTab] = useState<Tab>("calendar");
+  const opening = useRef<ReturnType<typeof openWorkspace> | null>(null);
+  const profile = workspace?.profile;
+  const teams = workspace?.teams ?? [];
+  const teamId = workspace?.teamId ?? null;
   const t = messages[locale];
   const effectiveTheme = themeMode === "system" ? systemTheme : themeMode;
 
   useEffect(() => {
     window.localStorage.setItem("meet-me.locale", locale);
+    document.documentElement.lang = locale;
   }, [locale]);
 
   useEffect(() => {
@@ -184,106 +115,30 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    if (!loading) return;
     let active = true;
-    async function initialize() {
-      setLoading(true);
-      setError("");
-      try {
-        const me = await apiRequest<Profile>("/api/me");
-        if (!active) return;
-        setProfile(me);
-
-        const invite = new URLSearchParams(window.location.search).get("invite");
-        let invitedTeamId: number | null = null;
-        let inviteError = "";
-        if (invite) {
-          try {
-            const joined = await apiRequest<{ team_id: number }>("/api/join", {
-              method: "POST",
-              body: JSON.stringify({ invite_token: invite }),
-            });
-            invitedTeamId = joined.team_id;
-          } catch (requestError) {
-            inviteError = errorMessage(requestError, locale);
-          } finally {
-            window.history.replaceState({}, "", window.location.pathname);
-          }
-        }
-
-        const currentTeams = await apiRequest<Team[]>("/api/teams");
-        if (!active) return;
-        setTeams(currentTeams);
-        setTeamId(
-          invitedTeamId ??
-            (currentTeams.length > 0 ? currentTeams[0].chat_id : null),
-        );
-        setError(inviteError);
-      } catch (requestError) {
+    opening.current ??= openWorkspace();
+    void opening.current.then(
+      (data) => {
         if (active) {
-          setError(errorMessage(requestError, locale));
-        }
-      } finally {
-        if (active) {
+          setWorkspace(data);
           setLoading(false);
         }
-      }
-    }
-    void initialize();
-    return () => {
-      active = false;
-    };
-  }, []);
-
-  useEffect(() => {
-    if (teamId === null) {
-      setCalendar(null);
-      return;
-    }
-    let active = true;
-    setCalendarLoading(true);
-    apiRequest<CalendarData>(`/api/teams/${teamId}/calendar`)
-      .then((data) => {
-        if (!active) return;
-        setCalendar(data);
-        const today = data.window.start;
-        const end = data.window.end;
-        if (selectedDate < today || selectedDate > end) {
-          setSelectedDate(today);
-          setVisibleMonth(() => {
-            const current = localDate(today);
-            return new Date(current.getFullYear(), current.getMonth(), 1);
-          });
+      },
+      (error: Error) => {
+        if (active) {
+          setOpenError(error);
+          setLoading(false);
         }
-      })
-      .catch((requestError: unknown) => {
-        if (active) setError(errorMessage(requestError, locale));
-      })
-      .finally(() => {
-        if (active) setCalendarLoading(false);
-      });
-    return () => {
-      active = false;
-    };
-  }, [teamId, refreshKey]);
+      },
+    );
+    return () => { active = false; };
+  }, [loading]);
 
-  const cells = useMemo(() => calendarCells(visibleMonth), [visibleMonth]);
-  const minimumMonth = calendar
-    ? monthIndex(localDate(calendar.window.start))
-    : monthIndex(new Date());
-  const maximumMonth = calendar
-    ? monthIndex(localDate(calendar.window.end))
-    : minimumMonth;
-  const selectedAvailability = calendar?.days[selectedDate] ?? {};
-  const myAvailability = profile
-    ? selectedAvailability[String(profile.id)] ?? []
-    : [];
-  const availableSlots = [
-    ...DEFAULT_SLOTS,
-    ...(calendar?.custom_slots ?? []),
-  ];
-
-  function reloadCalendar() {
-    setRefreshKey((value) => value + 1);
+  function retryWorkspace() {
+    opening.current = null;
+    setOpenError(null);
+    setLoading(true);
   }
 
   function cycleTheme() {
@@ -294,110 +149,20 @@ export default function App() {
     });
   }
 
-  async function toggleAvailability(range: TimeRange) {
-    if (teamId === null) return;
-    const currentlyAvailable = myAvailability.some((item) =>
-      sameRange(item, range),
-    );
-    setError("");
-    try {
-      await apiRequest(
-        `/api/teams/${teamId}/calendar/${selectedDate}/availability`,
-        {
-          method: "PUT",
-          body: JSON.stringify({
-            start: range.start,
-            end: range.end,
-            available: !currentlyAvailable,
-          }),
-        },
-      );
-      reloadCalendar();
-    } catch (requestError) {
-      setError(errorMessage(requestError, locale));
-    }
+  function selectTeam(id: number) {
+    setWorkspace((current) => current && { ...current, teamId: id });
   }
 
-  async function addCustomSlot(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    if (!customStart || !customEnd || customStart >= customEnd) {
-      setError(t.invalidTime);
-      return;
-    }
-    if (teamId === null) return;
-    setError("");
-    try {
-      await apiRequest(`/api/teams/${teamId}/custom-slots`, {
-        method: "POST",
-        body: JSON.stringify({ start: customStart, end: customEnd }),
-      });
-      await apiRequest(
-        `/api/teams/${teamId}/calendar/${selectedDate}/availability`,
-        {
-          method: "PUT",
-          body: JSON.stringify({
-            start: customStart,
-            end: customEnd,
-            available: true,
-          }),
-        },
-      );
-      setCustomStart("");
-      setCustomEnd("");
-      reloadCalendar();
-    } catch (requestError) {
-      setError(errorMessage(requestError, locale));
-    }
-  }
-
-  async function removeCustomSlot(range: TimeRange) {
-    if (
-      teamId === null ||
-      !window.confirm(t.removeSlotConfirm)
-    ) {
-      return;
-    }
-    setError("");
-    try {
-      const query = new URLSearchParams({
-        start: range.start,
-        end: range.end,
-      }).toString();
-      await apiRequest(
-        `/api/teams/${teamId}/custom-slots?${query}`,
-        { method: "DELETE" },
-      );
-      reloadCalendar();
-    } catch (requestError) {
-      setError(errorMessage(requestError, locale));
-    }
-  }
-
-  async function leaveTeam() {
-    if (
-      teamId === null ||
-      !window.confirm(t.leaveConfirm)
-    ) {
-      return;
-    }
-    setError("");
-    try {
-      await apiRequest(`/api/teams/${teamId}/membership`, {
-        method: "DELETE",
-      });
-      const remainingTeams = teams.filter((team) => team.chat_id !== teamId);
-      setTeams(remainingTeams);
-      setTeamId(
-        remainingTeams.length > 0 ? remainingTeams[0].chat_id : null,
-      );
-      setCalendar(null);
-    } catch (requestError) {
-      setError(errorMessage(requestError, locale));
-    }
+  function leaveTeam(id: number) {
+    setWorkspace((current) => {
+      if (!current) return current;
+      const teams = current.teams.filter((team) => team.chat_id !== id);
+      return { ...current, teams, teamId: teams[0]?.chat_id ?? null };
+    });
   }
 
   if (loading) {
-    return <main className="page-state">{t.loading}</main>;
+    return <main className="page-state" role="status">{t.loading}</main>;
   }
 
   return (
@@ -445,297 +210,60 @@ export default function App() {
         </div>
       </header>
 
-      {error && (
-        <div
-          className="notice"
-          role="status"
-        >
-          <span>{error}</span>
-          <button type="button" onClick={() => setError("")} aria-label="Close">
-            ×
-          </button>
-        </div>
+
+      {openError && (
+        <Notice
+          locale={locale}
+          error={openError}
+          onRetry={window.Telegram?.WebApp?.initData ? retryWorkspace : undefined}
+        />
+      )}
+      {workspace?.inviteError && (
+        <Notice
+          locale={locale}
+          error={workspace.inviteError}
+          onRetry={workspace.retryInvite && !busy ? retryWorkspace : undefined}
+          onClose={() => setWorkspace((current) => current && { ...current, inviteError: null })}
+        />
       )}
 
-      <section className="workspace">
-        <div className="group-row">
-          {teams.length > 0 ? (
-            <label className="team-select">
-              <span>{t.chooseTeam}</span>
-              <select
-                value={teamId ?? ""}
-                onChange={(event) => {
-                  setError("");
-                  setCalendar(null);
-                  setTeamId(Number(event.target.value));
-                }}
-              >
-                {teams.map((team) => (
-                  <option key={team.chat_id} value={team.chat_id}>
-                    {team.title}
-                  </option>
-                ))}
-              </select>
-            </label>
-          ) : (
-            <div className="empty-panel">{t.noTeams}</div>
-          )}
-        </div>
-
-        {teamId !== null && (
-          <>
-            <nav className="tabs" aria-label="Application sections">
-              {(["calendar", "common", "people"] as const).map((value) => (
-                <button
-                  key={value}
-                  type="button"
-                  className={tab === value ? "tab active" : "tab"}
-                  onClick={() => setTab(value)}
+      {workspace && (
+        <section className="workspace">
+          <div className="group-row">
+            {teams.length > 0 ? (
+              <label className="team-select">
+                <span>{t.chooseTeam}</span>
+                <select
+                  value={teamId ?? ""}
+                  disabled={busy}
+                  onChange={(event) => selectTeam(Number(event.target.value))}
                 >
-                  {t[value]}
-                </button>
-              ))}
-            </nav>
-
-            {calendarLoading && <div className="loading-line">{t.loading}</div>}
-
-            {calendar && tab === "calendar" && (
-              <section className="panel calendar-panel">
-                <div className="month-heading">
-                  <button
-                    className="icon-button"
-                    type="button"
-                    aria-label={t.monthPrevious}
-                    disabled={monthIndex(visibleMonth) <= minimumMonth}
-                    onClick={() =>
-                      setVisibleMonth(
-                        (month) =>
-                          new Date(month.getFullYear(), month.getMonth() - 1, 1),
-                      )
-                    }
-                  >
-                    ‹
-                  </button>
-                  <h2>{formatMonth(visibleMonth, locale)}</h2>
-                  <button
-                    className="icon-button"
-                    type="button"
-                    aria-label={t.monthNext}
-                    disabled={monthIndex(visibleMonth) >= maximumMonth}
-                    onClick={() =>
-                      setVisibleMonth(
-                        (month) =>
-                          new Date(month.getFullYear(), month.getMonth() + 1, 1),
-                      )
-                    }
-                  >
-                    ›
-                  </button>
-                </div>
-
-                <div className="calendar-grid" role="grid">
-                  {t.dayNames.map((dayName) => (
-                    <div className="weekday" key={dayName} role="columnheader">
-                      {dayName}
-                    </div>
+                  {teams.map((team) => (
+                    <option key={team.chat_id} value={team.chat_id}>
+                      {team.title}
+                    </option>
                   ))}
-                  {cells.map((day, index) => {
-                    if (!day) {
-                      return <div className="day-empty" key={`empty-${index}`} />;
-                    }
-                    const key = dateKey(day);
-                    const isToday = key === calendar.window.start;
-                    const enabled =
-                      key >= calendar.window.start && key <= calendar.window.end;
-                    const selected = key === selectedDate;
-                    const hasAvailability = Object.values(
-                      calendar.days[key] ?? {},
-                    ).some((ranges) => ranges.length > 0);
-                    const classes = [
-                      "day-button",
-                      enabled ? "" : "day-disabled",
-                      isToday ? "day-today" : "",
-                      selected ? "day-selected" : "",
-                      hasAvailability ? "day-has-slots" : "",
-                    ]
-                      .filter(Boolean)
-                      .join(" ");
-                    return (
-                      <button
-                        key={key}
-                        className={classes}
-                        type="button"
-                        role="gridcell"
-                        disabled={!enabled}
-                        aria-pressed={selected}
-                        onClick={() => setSelectedDate(key)}
-                      >
-                        <span>{day.getDate()}</span>
-                        {hasAvailability && <i aria-hidden="true" />}
-                      </button>
-                    );
-                  })}
-                </div>
-
-                <div className="date-detail">
-                  <div className="section-heading">
-                    <div>
-                      <span className="eyebrow">{t.selectedDay}</span>
-                      <h3>{formatDate(selectedDate, locale)}</h3>
-                    </div>
-                  </div>
-                  <div className="availability-options">
-                    <h4>{t.yourSlots}</h4>
-                    <div className="slot-list">
-                      {availableSlots.map((range) => {
-                        const selected = myAvailability.some((item) =>
-                          sameRange(item, range),
-                        );
-                        const isCustom = !DEFAULT_SLOTS.some((item) =>
-                          sameRange(item, range),
-                        );
-                        return (
-                          <div className="slot-row" key={rangeLabel(range)}>
-                            <button
-                              className={
-                                selected ? "slot-button slot-selected" : "slot-button"
-                              }
-                              type="button"
-                              aria-pressed={selected}
-                              onClick={() => void toggleAvailability(range)}
-                            >
-                              <span className="slot-check">
-                                {selected ? "✓" : ""}
-                              </span>
-                              {rangeLabel(range)}
-                            </button>
-                            {isCustom && (
-                              <button
-                                className="remove-slot"
-                                type="button"
-                                onClick={() => void removeCustomSlot(range)}
-                                aria-label={`${t.remove} ${rangeLabel(range)}`}
-                              >
-                                ×
-                              </button>
-                            )}
-                          </div>
-                        );
-                      })}
-                    </div>
-
-                    <form className="custom-slot-form" onSubmit={addCustomSlot}>
-                      <h4>{t.addCustom}</h4>
-                      <div className="time-inputs">
-                        <label>
-                          <span>{t.start}</span>
-                          <input
-                            type="time"
-                            value={customStart}
-                            onChange={(event) => setCustomStart(event.target.value)}
-                            required
-                          />
-                        </label>
-                        <label>
-                          <span>{t.end}</span>
-                          <input
-                            type="time"
-                            value={customEnd}
-                            onChange={(event) => setCustomEnd(event.target.value)}
-                            required
-                          />
-                        </label>
-                        <button className="primary-button" type="submit">
-                          {t.add}
-                        </button>
-                      </div>
-                    </form>
-                  </div>
-
-                  <div className="member-availability">
-                    <h4>{t.everyone}</h4>
-                    {calendar.members.map((member) => {
-                      const ranges =
-                        selectedAvailability[String(member.user_id)] ?? [];
-                      return (
-                        <div className="member-row" key={member.user_id}>
-                          <span className="member-avatar">
-                            {member.name.slice(0, 1).toUpperCase()}
-                          </span>
-                          <span className="member-name">{member.name}</span>
-                          <span className="member-times">
-                            {ranges.length > 0
-                              ? ranges.map(rangeLabel).join(", ")
-                              : "—"}
-                          </span>
-                        </div>
-                      );
-                    })}
-                    {calendar.members.length === 0 && (
-                      <p className="muted">{t.noAvailability}</p>
-                    )}
-                  </div>
-                </div>
-              </section>
+                </select>
+              </label>
+            ) : (
+              <div className="empty-panel">{t.noTeams}</div>
             )}
+          </div>
 
-            {calendar && tab === "common" && (
-              <section className="panel list-panel">
-                <h2>{t.common}</h2>
-                {Object.keys(calendar.common).length === 0 ? (
-                  <p className="muted">{t.emptyCommon}</p>
-                ) : (
-                  <div className="common-list">
-                    {Object.entries(calendar.common)
-                      .sort(([left], [right]) => left.localeCompare(right))
-                      .map(([day, ranges]) => (
-                        <article className="common-day" key={day}>
-                          <div className="common-date">{formatDate(day, locale)}</div>
-                          <div className="range-chips">
-                            {ranges.map((range) => (
-                              <span className="range-chip" key={rangeLabel(range)}>
-                                {rangeLabel(range)}
-                              </span>
-                            ))}
-                          </div>
-                        </article>
-                      ))}
-                  </div>
-                )}
-              </section>
-            )}
-
-            {calendar && tab === "people" && (
-              <section className="panel list-panel">
-                <div className="section-heading">
-                  <h2>{t.people}</h2>
-                  <button
-                    className="text-button danger"
-                    type="button"
-                    onClick={() => void leaveTeam()}
-                  >
-                    {t.leave}
-                  </button>
-                </div>
-                {calendar.members.length === 0 ? (
-                  <p className="muted">{t.emptyPeople}</p>
-                ) : (
-                  <div className="people-list">
-                    {calendar.members.map((member) => (
-                      <div className="member-row" key={member.user_id}>
-                        <span className="member-avatar">
-                          {member.name.slice(0, 1).toUpperCase()}
-                        </span>
-                        <span className="member-name">{member.name}</span>
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </section>
-            )}
-          </>
-        )}
-      </section>
+          {teamId !== null && (
+            <TeamWorkspace
+              key={teamId}
+              teamId={teamId}
+              userId={workspace.profile.id}
+              locale={locale}
+              tab={tab}
+              onTabChange={setTab}
+              onBusyChange={setBusy}
+              onLeave={leaveTeam}
+            />
+          )}
+        </section>
+      )}
     </main>
   );
 }

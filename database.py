@@ -1,3 +1,4 @@
+import asyncio
 from datetime import date, time
 import hashlib
 import secrets
@@ -20,6 +21,8 @@ SLOT_NAMES = {
     "evening": "17:00–21:00",
 }
 
+SCHEMA_LOCK_KEY = 0x4D4545544D45
+READINESS_TIMEOUT = 1.0
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS teams (
@@ -69,9 +72,43 @@ CREATE INDEX IF NOT EXISTS availability_team_day_idx
     ON availability(team_id, day);
 """
 
+UPSERT_TEAM = """
+INSERT INTO teams (chat_id, title)
+VALUES ($1, $2)
+ON CONFLICT (chat_id) DO UPDATE SET title = EXCLUDED.title
+"""
+
+UPSERT_MEMBER = """
+INSERT INTO members (team_id, user_id, name)
+VALUES ($1, $2, $3)
+ON CONFLICT (team_id, user_id) DO UPDATE SET name = EXCLUDED.name
+"""
+
+INSERT_AVAILABILITY = """
+INSERT INTO availability (team_id, user_id, day, start_time, end_time)
+VALUES ($1, $2, $3, $4, $5)
+ON CONFLICT DO NOTHING
+"""
+
 
 def _time_label(value: time) -> str:
     return value.strftime("%H:%M")
+
+
+async def _lock_membership(
+    connection: asyncpg.Connection, chat_id: int, user_id: int
+) -> bool:
+    # Interval mutations and membership deletion must serialize for this member.
+    member = await connection.fetchval(
+        """
+        SELECT 1 FROM members
+        WHERE team_id = $1 AND user_id = $2
+        FOR NO KEY UPDATE
+        """,
+        chat_id,
+        user_id,
+    )
+    return member is not None
 
 
 class Database:
@@ -82,15 +119,21 @@ class Database:
     async def init(self) -> None:
         if self.pool is not None:
             return
-        self.pool = await asyncpg.create_pool(self.database_url)
+        pool = await asyncpg.create_pool(self.database_url)
         initialized = False
         try:
-            async with self.pool.acquire() as connection:
-                await connection.execute(SCHEMA)
+            async with pool.acquire() as connection:
+                async with connection.transaction():
+                    await connection.execute(
+                        "SELECT pg_advisory_xact_lock($1::bigint)",
+                        SCHEMA_LOCK_KEY,
+                    )
+                    await connection.execute(SCHEMA)
             initialized = True
         finally:
             if not initialized:
-                await self.close()
+                await pool.close()
+        self.pool = pool
 
     async def close(self) -> None:
         if self.pool is not None:
@@ -102,31 +145,28 @@ class Database:
             raise RuntimeError("Database.init() must be called before database use.")
         return self.pool
 
+    async def is_ready(self) -> bool:
+        if self.pool is None:
+            return False
+        try:
+            async with self.pool.acquire(timeout=READINESS_TIMEOUT) as connection:
+                result = await connection.fetchval("SELECT 1", timeout=READINESS_TIMEOUT)
+        except (
+            asyncio.TimeoutError,
+            OSError,
+            asyncpg.PostgresError,
+            asyncpg.InterfaceError,
+        ):
+            return False
+        return result == 1
+
     async def ensure_team(self, chat_id: int, title: str) -> None:
         async with self._pool().acquire() as connection:
-            await connection.execute(
-                """
-                INSERT INTO teams (chat_id, title)
-                VALUES ($1, $2)
-                ON CONFLICT (chat_id) DO UPDATE SET title = EXCLUDED.title
-                """,
-                chat_id,
-                title,
-            )
+            await connection.execute(UPSERT_TEAM, chat_id, title)
 
     async def join_team(self, chat_id: int, user_id: int, name: str) -> bool:
         async with self._pool().acquire() as connection:
-            await connection.execute(
-                """
-                INSERT INTO members (team_id, user_id, name)
-                VALUES ($1, $2, $3)
-                ON CONFLICT (team_id, user_id)
-                DO UPDATE SET name = EXCLUDED.name
-                """,
-                chat_id,
-                user_id,
-                name,
-            )
+            await connection.execute(UPSERT_MEMBER, chat_id, user_id, name)
         return True
 
     async def leave_team(self, chat_id: int, user_id: int) -> bool:
@@ -165,8 +205,13 @@ class Database:
         token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
         async with self._pool().acquire() as connection:
             async with connection.transaction():
+                # Serialize rotations while allowing member inserts to check the team FK.
                 await connection.execute(
-                    "UPDATE team_invites SET active = FALSE WHERE team_id = $1",
+                    "SELECT 1 FROM teams WHERE chat_id = $1 FOR NO KEY UPDATE",
+                    chat_id,
+                )
+                await connection.execute(
+                    "UPDATE team_invites SET active = FALSE WHERE team_id = $1 AND active",
                     chat_id,
                 )
                 await connection.execute(
@@ -192,22 +237,13 @@ class Database:
                     """
                     SELECT team_id FROM team_invites
                     WHERE token_hash = $1 AND active = TRUE
+                    FOR SHARE
                     """,
                     token_hash,
                 )
                 if team_id is None:
                     return None
-                await connection.execute(
-                    """
-                    INSERT INTO members (team_id, user_id, name)
-                    VALUES ($1, $2, $3)
-                    ON CONFLICT (team_id, user_id)
-                    DO UPDATE SET name = EXCLUDED.name
-                    """,
-                    team_id,
-                    user_id,
-                    name,
-                )
+                await connection.execute(UPSERT_MEMBER, team_id, user_id, name)
         return int(team_id)
 
     async def list_teams(self, user_id: int) -> list[dict[str, Any]]:
@@ -243,32 +279,23 @@ class Database:
         if start_time >= end_time:
             raise ValueError("The interval end must be later than its start.")
         async with self._pool().acquire() as connection:
-            is_member = await connection.fetchval(
-                """
-                SELECT EXISTS (
-                    SELECT 1 FROM members
-                    WHERE team_id = $1 AND user_id = $2
+            async with connection.transaction():
+                if not await _lock_membership(connection, chat_id, user_id):
+                    raise LookupError("Join the group before creating a custom interval.")
+                if (start_time, end_time) in SLOT_RANGES.values():
+                    return False
+                row = await connection.fetchrow(
+                    """
+                    INSERT INTO custom_slots (team_id, user_id, start_time, end_time)
+                    VALUES ($1, $2, $3, $4)
+                    ON CONFLICT (team_id, user_id, start_time, end_time) DO NOTHING
+                    RETURNING id
+                    """,
+                    chat_id,
+                    user_id,
+                    start_time,
+                    end_time,
                 )
-                """,
-                chat_id,
-                user_id,
-            )
-            if not is_member:
-                raise LookupError("Join the group before creating a custom interval.")
-            if (start_time, end_time) in SLOT_RANGES.values():
-                return False
-            row = await connection.fetchrow(
-                """
-                INSERT INTO custom_slots (team_id, user_id, start_time, end_time)
-                VALUES ($1, $2, $3, $4)
-                ON CONFLICT (team_id, user_id, start_time, end_time) DO NOTHING
-                RETURNING id
-                """,
-                chat_id,
-                user_id,
-                start_time,
-                end_time,
-            )
         return row is not None
 
     async def remove_custom_slot(
@@ -280,11 +307,14 @@ class Database:
     ) -> bool:
         async with self._pool().acquire() as connection:
             async with connection.transaction():
+                if not await _lock_membership(connection, chat_id, user_id):
+                    return False
                 slot_id = await connection.fetchval(
                     """
-                    SELECT id FROM custom_slots
+                    DELETE FROM custom_slots
                     WHERE team_id = $1 AND user_id = $2
                       AND start_time = $3 AND end_time = $4
+                    RETURNING id
                     """,
                     chat_id,
                     user_id,
@@ -304,10 +334,6 @@ class Database:
                     start_time,
                     end_time,
                 )
-                await connection.execute(
-                    "DELETE FROM custom_slots WHERE id = $1",
-                    slot_id,
-                )
         return True
 
     async def set_availability(
@@ -324,42 +350,26 @@ class Database:
 
         async with self._pool().acquire() as connection:
             async with connection.transaction():
-                if not await connection.fetchval(
-                    """
-                    SELECT EXISTS (
-                        SELECT 1 FROM members
-                        WHERE team_id = $1 AND user_id = $2
-                    )
-                    """,
-                    chat_id,
-                    user_id,
-                ):
+                if not await _lock_membership(connection, chat_id, user_id):
                     raise LookupError("Join the group before marking availability.")
 
                 if available:
-                    is_default = (start_time, end_time) in SLOT_RANGES.values()
-                    is_custom = await connection.fetchval(
-                        """
-                        SELECT EXISTS (
+                    if (start_time, end_time) not in SLOT_RANGES.values():
+                        is_custom = await connection.fetchval(
+                            """
                             SELECT 1 FROM custom_slots
                             WHERE team_id = $1 AND user_id = $2
                               AND start_time = $3 AND end_time = $4
+                            """,
+                            chat_id,
+                            user_id,
+                            start_time,
+                            end_time,
                         )
-                        """,
-                        chat_id,
-                        user_id,
-                        start_time,
-                        end_time,
-                    )
-                    if not is_default and not is_custom:
-                        raise LookupError("Add this custom interval before selecting it.")
+                        if not is_custom:
+                            raise LookupError("Add this custom interval before selecting it.")
                     await connection.execute(
-                        """
-                        INSERT INTO availability
-                            (team_id, user_id, day, start_time, end_time)
-                        VALUES ($1, $2, $3, $4, $5)
-                        ON CONFLICT DO NOTHING
-                        """,
+                        INSERT_AVAILABILITY,
                         chat_id,
                         user_id,
                         day,
@@ -393,24 +403,14 @@ class Database:
         start_time, end_time = interval
         async with self._pool().acquire() as connection:
             async with connection.transaction():
-                if not await connection.fetchval(
-                    """
-                    SELECT EXISTS (
-                        SELECT 1 FROM members
-                        WHERE team_id = $1 AND user_id = $2
-                    )
-                    """,
-                    chat_id,
-                    user_id,
-                ):
+                if not await _lock_membership(connection, chat_id, user_id):
                     raise LookupError("Join the group before marking availability.")
-                existing = await connection.fetchval(
+                deleted = await connection.fetchval(
                     """
-                    SELECT EXISTS (
-                        SELECT 1 FROM availability
-                        WHERE team_id = $1 AND user_id = $2 AND day = $3
-                          AND start_time = $4 AND end_time = $5
-                    )
+                    DELETE FROM availability
+                    WHERE team_id = $1 AND user_id = $2 AND day = $3
+                      AND start_time = $4 AND end_time = $5
+                    RETURNING 1
                     """,
                     chat_id,
                     user_id,
@@ -418,27 +418,10 @@ class Database:
                     start_time,
                     end_time,
                 )
-                if existing:
-                    await connection.execute(
-                        """
-                        DELETE FROM availability
-                        WHERE team_id = $1 AND user_id = $2 AND day = $3
-                          AND start_time = $4 AND end_time = $5
-                        """,
-                        chat_id,
-                        user_id,
-                        day,
-                        start_time,
-                        end_time,
-                    )
+                if deleted:
                     return False
                 await connection.execute(
-                    """
-                    INSERT INTO availability
-                        (team_id, user_id, day, start_time, end_time)
-                    VALUES ($1, $2, $3, $4, $5)
-                    ON CONFLICT DO NOTHING
-                    """,
+                    INSERT_AVAILABILITY,
                     chat_id,
                     user_id,
                     day,
@@ -470,32 +453,17 @@ class Database:
             if (row["start_time"], row["end_time"]) in by_range
         }
 
-    async def common_slots(self, chat_id: int) -> list[tuple[date, str]]:
+    async def import_legacy_calendar(
+        self,
+        teams: list[tuple[int, str]],
+        members: list[tuple[int, int, str]],
+        availability: list[tuple[int, int, date, time, time]],
+    ) -> None:
         async with self._pool().acquire() as connection:
-            member_count = await connection.fetchval(
-                "SELECT COUNT(*) FROM members WHERE team_id = $1",
-                chat_id,
-            )
-            if not member_count:
-                return []
-            rows = await connection.fetch(
-                """
-                SELECT day, start_time, end_time
-                FROM availability
-                WHERE team_id = $1
-                GROUP BY day, start_time, end_time
-                HAVING COUNT(DISTINCT user_id) = $2
-                ORDER BY day, start_time
-                """,
-                chat_id,
-                member_count,
-            )
-        by_range = {value: key for key, value in SLOT_RANGES.items()}
-        return [
-            (row["day"], by_range[(row["start_time"], row["end_time"])])
-            for row in rows
-            if (row["start_time"], row["end_time"]) in by_range
-        ]
+            async with connection.transaction():
+                await connection.executemany(UPSERT_TEAM, teams)
+                await connection.executemany(UPSERT_MEMBER, members)
+                await connection.executemany(INSERT_AVAILABILITY, availability)
 
     async def calendar_data(
         self,
@@ -504,7 +472,9 @@ class Database:
         start_date: date,
         end_date: date,
     ) -> Optional[dict[str, Any]]:
-        async with self._pool().acquire() as connection:
+        async with self._pool().acquire() as connection, connection.transaction(
+            isolation="repeatable_read", readonly=True
+        ):
             team = await connection.fetchrow(
                 """
                 SELECT t.chat_id, t.title

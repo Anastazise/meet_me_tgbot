@@ -44,7 +44,9 @@ def validate_init_data(
         data_check_string.encode("utf-8"),
         hashlib.sha256,
     ).hexdigest()
-    if not hmac.compare_digest(received_hash, expected_hash):
+    if not received_hash.isascii() or not hmac.compare_digest(
+        received_hash, expected_hash
+    ):
         raise TelegramAuthError("Telegram initialization signature is invalid.")
 
     try:
